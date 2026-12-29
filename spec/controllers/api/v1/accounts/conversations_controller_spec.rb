@@ -33,6 +33,54 @@ RSpec.describe 'Conversations API', type: :request do
         expect(body[:data][:meta].keys).to include(:all_count, :mine_count, :assigned_count, :unassigned_count)
         expect(body[:data][:payload].first[:uuid]).to eq(conversation.uuid)
         expect(body[:data][:payload].first[:messages].first[:id]).to eq(message.id)
+        expect(body[:data][:payload].first[:last_message_at]).to eq(message.reload.created_at.to_f)
+      end
+
+      it 'shows whether each session is verified without a contact query for each conversation' do
+        conversations = [conversation, *create_list(:conversation, 2, account: account, inbox: conversation.inbox)]
+        conversation.contact.assign_verified_attributes({ identifier: 'user-1' }, source: 'jwt')
+        conversation.contact.save!
+        conversation.contact_inbox.update!(verified_identifier: 'user-1')
+        headers = agent.create_new_auth_token
+        contact_queries = []
+        subscriber = ->(*, payload) { contact_queries << payload[:sql] if payload[:sql].start_with?('SELECT "contacts".*') }
+
+        ActiveSupport::Notifications.subscribed(subscriber, 'sql.active_record') do
+          get "/api/v1/accounts/#{account.id}/conversations", headers: headers, as: :json
+        end
+
+        verified = response.parsed_body.dig('data', 'payload').to_h { |row| [row['id'], row.dig('meta', 'hmac_verified')] }
+        expect(verified).to eq(conversations.to_h { |row| [row.display_id, row == conversation] })
+        expect(contact_queries.size).to eq(1)
+      end
+
+      it 'lists the users participating in each conversation' do
+        create(:conversation_participant, conversation: conversation, account: account, user: agent)
+
+        get "/api/v1/accounts/#{account.id}/conversations", headers: agent.create_new_auth_token, as: :json
+
+        expect(response).to have_http_status(:success)
+        payload = response.parsed_body.dig('data', 'payload')
+        expect(payload.first.dig('meta', 'participant_ids')).to eq([agent.id])
+      end
+
+      it 'sorts by latest public message with empty conversations last' do
+        account.enable_features!(:last_message_sort)
+        first = create(:message, conversation: conversation, account: account, created_at: 1.hour.ago)
+        newer = create(:conversation, account: account, inbox: conversation.inbox)
+        empty = create(:conversation, account: account, inbox: conversation.inbox)
+        second = create(:message, conversation: newer, account: account)
+        create(:message, conversation: conversation, account: account, private: true)
+
+        get "/api/v1/accounts/#{account.id}/conversations", params: { sort_by: 'last_message_at_desc' }, headers: agent.create_new_auth_token
+        expect(response).to have_http_status(:success)
+        rows = response.parsed_body.dig('data', 'payload')
+        expected = [
+          [newer.display_id, second.reload.created_at.to_f],
+          [conversation.display_id, first.reload.created_at.to_f],
+          [empty.display_id, nil]
+        ]
+        expect(rows.pluck('id', 'last_message_at')).to eq(expected)
       end
 
       it 'lists a conversation whose assignee no longer exists as unassigned' do

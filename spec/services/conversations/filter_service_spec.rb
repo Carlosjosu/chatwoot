@@ -83,6 +83,15 @@ describe Conversations::FilterService do
         expect(result[:conversations].map(&:id)).to eq expected.sort_on_last_activity_at.ids
       end
 
+      it 'orders filtered conversations by their public message time before pagination' do
+        account.enable_features!(:last_message_sort)
+        create(:message, account: account, conversation: en_conversation_1)
+        create(:message, account: account, conversation: en_conversation_2, private: true)
+        params.merge!(payload: payload, sort_by: 'last_message_at_asc')
+
+        expect(filter_service.new(params, user_1, account).perform[:conversations]).to eq([en_conversation_1, en_conversation_2])
+      end
+
       it 'sorts by the whitelisted sort_by param' do
         params[:payload] = payload
         params[:sort_by] = 'created_at_desc'
@@ -1032,6 +1041,42 @@ describe Conversations::FilterService do
       service = filter_service.new(params, user_1, account)
       result = service.perform
       expect(result[:conversations].count).to eq 1
+    end
+  end
+
+  describe 'malformed condition keys' do
+    def perform_with(condition)
+      params = { payload: [condition.with_indifferent_access] }
+      filter_service.new(params, user_1, account).perform
+    end
+
+    it 'rejects a non-string attribute_key' do
+      condition = { attribute_key: %w[status conversation_type], filter_operator: 'equal_to', values: ['platinum'] }
+
+      expect { perform_with(condition) }.to raise_error(CustomExceptions::CustomFilter::InvalidValue)
+    end
+
+    it 'rejects a non-string custom_attribute_type' do
+      condition = {
+        attribute_key: 'conversation_type',
+        filter_operator: 'equal_to',
+        custom_attribute_type: ['conversation_attribute'],
+        values: ['platinum']
+      }
+
+      expect { perform_with(condition) }.to raise_error(CustomExceptions::CustomFilter::InvalidValue)
+    end
+
+    it 'rejects a non-string filter_operator' do
+      condition = { attribute_key: 'status', filter_operator: ['equal_to'], values: ['open'] }
+
+      expect { perform_with(condition) }.to raise_error(CustomExceptions::CustomFilter::InvalidValue)
+    end
+
+    it 'rejects a non-string query_operator through the AND/OR allowlist' do
+      condition = { attribute_key: 'status', filter_operator: 'equal_to', query_operator: ['AND'], values: ['open'] }
+
+      expect { perform_with(condition) }.to raise_error(CustomExceptions::CustomFilter::InvalidQueryOperator)
     end
   end
 end

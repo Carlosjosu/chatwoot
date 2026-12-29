@@ -2,6 +2,7 @@ class Webhooks::WhatsappController < ActionController::API
   include MetaTokenVerifyConcern
 
   before_action :verify_meta_signature!, only: :process_payload
+  before_action :verify_webhook_token!, only: :process_payload
 
   def process_payload
     if inactive_whatsapp_number?
@@ -12,16 +13,16 @@ class Webhooks::WhatsappController < ActionController::API
 
     return head :ok if tracking_events_only?
 
-    Webhooks::WhatsappEventsJob.perform_later(params.to_unsafe_hash)
+    Webhooks::WhatsappEventsJob.perform_later(meta_payload.merge(phone_number: params[:phone_number]))
     head :ok
   end
 
   private
 
   def tracking_events_only?
-    return false unless params[:object] == 'whatsapp_business_account'
+    return false unless meta_payload[:object] == 'whatsapp_business_account'
 
-    changes = params.fetch(:entry, []).flat_map { |entry| entry.fetch(:changes, []) }
+    changes = meta_payload.fetch(:entry, []).flat_map { |entry| entry.fetch(:changes, []) }
     changes.present? && changes.all? { |change| change[:field] == 'tracking_events' }
   end
 
@@ -60,10 +61,22 @@ class Webhooks::WhatsappController < ActionController::API
     whatsapp_channel&.app_secret_pending? && channel_meta_app_secrets(whatsapp_channel).blank?
   end
 
-  def whatsapp_business_payload_channel
-    return unless params[:object] == 'whatsapp_business_account'
+  def verify_webhook_token!
+    return unless whatsapp_channel&.provider == 'default'
 
-    metadata = params.dig(:entry, 0, :changes, 0, :value, :metadata)
+    expected_token = whatsapp_channel.provider_config['webhook_token']
+    if expected_token.blank?
+      Rails.logger.warn("[WHATSAPP] Accepted webhook without a webhook token for channel #{whatsapp_channel.id}")
+      return
+    end
+
+    head :unauthorized unless ActiveSupport::SecurityUtils.secure_compare(params[:webhook_token].to_s, expected_token)
+  end
+
+  def whatsapp_business_payload_channel
+    return unless meta_payload[:object] == 'whatsapp_business_account'
+
+    metadata = meta_payload.dig(:entry, 0, :changes, 0, :value, :metadata)
     return if metadata.blank?
 
     Whatsapp::WebhookChannelFinderService.new(

@@ -235,6 +235,85 @@ RSpec.describe Conversation, type: :model do
     end
   end
 
+  describe 'activity messages for auto-translate changes' do
+    let(:account) { create(:account) }
+    let(:agent) { create(:user, account: account, role: :agent) }
+    let(:conversation) { create(:conversation, account: account) }
+
+    before do
+      conversation
+      Current.user = agent
+    end
+
+    after { Current.reset }
+
+    it 'names the agent who turned auto-translate off' do
+      expect { conversation.update!(auto_translate_disabled: true) }
+        .to have_enqueued_job(Conversations::ActivityMessageJob)
+        .with(conversation, hash_including(content: "#{agent.name} turned off auto-translate for this conversation"))
+    end
+
+    it 'names the agent who turned auto-translate back on' do
+      conversation.update!(auto_translate_disabled: true)
+
+      expect { conversation.update!(auto_translate_disabled: false) }
+        .to have_enqueued_job(Conversations::ActivityMessageJob)
+        .with(conversation, hash_including(content: "#{agent.name} turned on auto-translate for this conversation"))
+    end
+
+    it 'does not post when the value goes from unset to on' do
+      expect { conversation.update!(auto_translate_disabled: false) }
+        .not_to have_enqueued_job(Conversations::ActivityMessageJob)
+    end
+
+    it 'does not post when another additional attribute changes' do
+      conversation.update!(auto_translate_disabled: true)
+
+      expect { conversation.update!(additional_attributes: conversation.additional_attributes.merge('conversation_language' => 'tr')) }
+        .not_to have_enqueued_job(Conversations::ActivityMessageJob)
+    end
+
+    it 'does not post when no agent made the change' do
+      Current.user = nil
+
+      expect { conversation.update!(auto_translate_disabled: true) }
+        .not_to have_enqueued_job(Conversations::ActivityMessageJob)
+    end
+  end
+
+  describe 'activity messages for changes made by a Captain assistant' do
+    let(:account) { create(:account) }
+    let(:assistant) { create(:captain_assistant, account: account) }
+    let(:conversation) { create(:conversation, account: account) }
+    let(:label) { create(:label, account: account) }
+
+    after { Current.reset }
+
+    it 'names the assistant when it adds a label' do
+      Current.executed_by = assistant
+
+      expect { conversation.add_labels([label.title]) }
+        .to have_enqueued_job(Conversations::ActivityMessageJob)
+        .with(conversation, hash_including(content: "#{assistant.name} added #{label.title}"))
+    end
+
+    it 'names the assistant when it sets the priority' do
+      Current.executed_by = assistant
+
+      expect { conversation.update!(priority: :high) }
+        .to have_enqueued_job(Conversations::ActivityMessageJob)
+        .with(conversation, hash_including(content: "#{assistant.name} set the priority to high"))
+    end
+
+    it 'keeps the automation name for an automation rule' do
+      Current.executed_by = create(:automation_rule, account: account)
+
+      expect { conversation.add_labels([label.title]) }
+        .to have_enqueued_job(Conversations::ActivityMessageJob)
+        .with(conversation, hash_including(content: "Automation System added #{label.title}"))
+    end
+  end
+
   describe 'activity messages for changes made through Copilot' do
     let(:account) { create(:account) }
     let(:agent) { create(:user, account: account, role: :administrator) }
@@ -251,7 +330,7 @@ RSpec.describe Conversation, type: :model do
                                             approval_message_id: card.id })
     end
 
-    before { account.enable_features!('copilot_workflows') }
+    before { account.enable_features!('captain_integration') }
 
     after { Current.reset }
 
